@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Student Wellness Platform</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Firebase Libraries -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.3/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.3/firebase-auth.js";
+        import { getFirestore, doc, collection, addDoc, onSnapshot, query, orderBy } from "https://www.gstatic.com/firebasejs/10.12.3/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/10.12.3/firebase-app.js";
+
+        // Set Firebase log level for debugging
+        setLogLevel('debug');
+
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+
+        let userId = null;
+        let unsubscribe = null;
+
+        // Custom alert function
+        const showAlert = (message) => {
+            const modal = document.getElementById('alertModal');
+            const alertMessage = document.getElementById('alertMessage');
+            alertMessage.textContent = message;
+            modal.classList.remove('hidden');
+        };
+
+        const hideAlert = () => {
+            const modal = document.getElementById('alertModal');
+            modal.classList.add('hidden');
+        };
+
+        document.addEventListener('DOMContentLoaded', () => {
+            const closeModal = document.getElementById('closeModal');
+            closeModal.addEventListener('click', hideAlert);
+
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                    document.getElementById('userIdDisplay').textContent = userId;
+                    // Listen to wellness entries for the current user
+                    setupDataListener();
+                } else {
+                    // Sign in with custom token or anonymously
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    } catch (error) {
+                        console.error("Error during authentication:", error);
+                        showAlert("Authentication failed. Please try again.");
+                    }
+                }
+            });
+
+            // Handle mood selection clicks
+            const moods = document.querySelectorAll('.mood-emoji');
+            moods.forEach(mood => {
+                mood.addEventListener('click', () => {
+                    moods.forEach(m => m.classList.remove('selected'));
+                    mood.classList.add('selected');
+                });
+            });
+
+            // Handle form submission
+            document.getElementById('checkinForm').addEventListener('submit', async (e) => {
+                e.preventDefault();
+                if (!userId) {
+                    showAlert("Authentication not ready. Please wait.");
+                    return;
+                }
+
+                const selectedMood = document.querySelector('.mood-emoji.selected');
+                const journalEntry = document.getElementById('journalEntry').value;
+
+                if (!selectedMood) {
+                    showAlert("Please select a mood before submitting.");
+                    return;
+                }
+
+                const moodValue = parseInt(selectedMood.dataset.mood);
+                
+                // Simulate AI-driven sentiment analysis
+                const { sentimentScore, emotionalState } = analyzeSentiment(journalEntry);
+
+                try {
+                    await addDoc(collection(db, `artifacts/${appId}/users/${userId}/wellness_entries`), {
+                        mood: moodValue,
+                        journal: journalEntry,
+                        sentimentScore: sentimentScore,
+                        emotionalState: emotionalState,
+                        timestamp: new Date()
+                    });
+                    e.target.reset();
+                    moods.forEach(m => m.classList.remove('selected'));
+                    showAlert("Check-in saved successfully!");
+                } catch (e) {
+                    console.error("Error adding document: ", e);
+                    showAlert("Error saving check-in. Please try again.");
+                }
+            });
+
+            // Mock sentiment analysis function
+            const analyzeSentiment = (text) => {
+                // This is a placeholder. A real application would use a server-side model.
+                if (!text) return { sentimentScore: 0, emotionalState: 'Neutral' };
+                const lowerText = text.toLowerCase();
+                if (lowerText.includes('happy') || lowerText.includes('great') || lowerText.includes('excited')) {
+                    return { sentimentScore: 1, emotionalState: 'Joy' };
+                }
+                if (lowerText.includes('sad') || lowerText.includes('bad') || lowerText.includes('unhappy')) {
+                    return { sentimentScore: -1, emotionalState: 'Sadness' };
+                }
+                if (lowerText.includes('stressed') || lowerText.includes('anxious') || lowerText.includes('worried')) {
+                    return { sentimentScore: -1, emotionalState: 'Anxiety' };
+                }
+                if (lowerText.includes('tired') || lowerText.includes('exhausted')) {
+                    return { sentimentScore: -0.5, emotionalState: 'Fatigue' };
+                }
+                return { sentimentScore: 0, emotionalState: 'Neutral' };
+            };
+
+            const chartData = {
+                moods: [],
+                dates: [],
+                emotionalStates: {}
+            };
+            
+            let myChart = null;
+
+            const setupDataListener = () => {
+                if (unsubscribe) {
+                    unsubscribe();
+                }
+                const q = query(collection(db, `artifacts/${appId}/users/${userId}/wellness_entries`), orderBy("timestamp", "desc"));
+                unsubscribe = onSnapshot(q, (snapshot) => {
+                    chartData.moods = [];
+                    chartData.dates = [];
+                    chartData.emotionalStates = {};
+                    snapshot.forEach((doc) => {
+                        const data = doc.data();
+                        const date = new Date(data.timestamp.toDate()).toLocaleDateString();
+                        chartData.moods.unshift(data.mood);
+                        chartData.dates.unshift(date);
+                        chartData.emotionalStates[data.emotionalState] = (chartData.emotionalStates[data.emotionalState] || 0) + 1;
+                    });
+                    renderCharts();
+                    updateRecommendations();
+                }, (error) => {
+                    console.error("Error listening to data:", error);
+                });
+            };
+
+            const renderCharts = () => {
+                const ctx = document.getElementById('moodChart').getContext('2d');
+                if (myChart) {
+                    myChart.destroy();
+                }
+                myChart = new Chart(ctx, {
+                    type: 'line',
+                    data: {
+                        labels: chartData.dates,
+                        datasets: [{
+                            label: 'Daily Mood Score',
+                            data: chartData.moods,
+                            borderColor: '#3B82F6',
+                            backgroundColor: 'rgba(59, 130, 246, 0.2)',
+                            tension: 0.4,
+                            fill: true,
+                            pointRadius: 5
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: {
+                            legend: {
+                                display: false
+                            },
+                            title: {
+                                display: true,
+                                text: 'Your Wellness Trends Over Time',
+                                font: { size: 18 }
+                            }
+                        },
+                        scales: {
+                            y: {
+                                beginAtZero: false,
+                                max: 5,
+                                min: -5,
+                                ticks: {
+                                    stepSize: 1,
+                                    callback: function(value) {
+                                        const labels = {
+                                            5: 'Excellent', 3: 'Good', 0: 'Neutral', -3: 'Bad', -5: 'Awful'
+                                        };
+                                        return labels[value] || '';
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            };
+
+            const updateRecommendations = () => {
+                const recommendationsDiv = document.getElementById('recommendations');
+                if (chartData.moods.length === 0) {
+                    recommendationsDiv.innerHTML = `<p class="text-gray-500">Check in daily to see personalized recommendations here!</p>`;
+                    return;
+                }
+
+                const lastMood = chartData.moods[chartData.moods.length - 1];
+                let recommendationText = '';
+                let recommendationTitle = '';
+                const resources = {
+                    'happy': 'Keep up the good work! Try sharing your positive energy with others.',
+                    'neutral': 'It seems like a neutral day. Try a new hobby or get outside for a walk.',
+                    'sad': 'It\'s okay not to be okay. Take a moment for yourself and practice some deep breathing.',
+                    'anxious': 'Feeling overwhelmed? Try a 5-minute guided meditation to calm your mind.',
+                    'fatigue': 'Feeling low on energy? Take a short nap or hydrate with a glass of water.'
+                };
+
+                const lastEmotionalState = Object.keys(chartData.emotionalStates).sort((a, b) => chartData.emotionalStates[b] - chartData.emotionalStates[a])[0] || 'neutral';
+                recommendationText = resources[lastEmotionalState.toLowerCase()] || resources['neutral'];
+                recommendationTitle = `A tip for you:`;
+
+                recommendationsDiv.innerHTML = `
+                    <div class="p-6 bg-gradient-to-br from-blue-50 to-indigo-100 rounded-2xl shadow-lg border border-blue-200">
+                        <h3 class="text-xl font-semibold text-gray-800 mb-2">${recommendationTitle}</h3>
+                        <p class="text-gray-600">${recommendationText}</p>
+                    </div>
+                `;
+            };
+        });
+
+        // Function to copy UserId to clipboard
+        window.copyUserId = () => {
+            const userIdText = document.getElementById('userIdDisplay').textContent;
+            const tempInput = document.createElement('textarea');
+            tempInput.value = userIdText;
+            document.body.appendChild(tempInput);
+            tempInput.select();
+            document.execCommand('copy');
+            document.body.removeChild(tempInput);
+            showAlert('User ID copied to clipboard!');
+        };
+    </script>
+    <style>
+        body { font-family: 'Inter', sans-serif; }
+        .mood-emoji {
+            @apply text-4xl p-4 rounded-full cursor-pointer transition-all duration-200 ease-in-out transform hover:scale-110;
+        }
+        .mood-emoji.selected {
+            @apply ring-4 ring-blue-500 bg-blue-100;
+        }
+        .text-input {
+            @apply p-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen flex flex-col items-center p-4">
+
+    <!-- Custom Alert Modal -->
+    <div id="alertModal" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-gray-900 bg-opacity-50 transition-opacity">
+        <div class="bg-white rounded-2xl p-6 shadow-xl max-w-sm w-full transform transition-all scale-95 md:scale-100">
+            <div class="flex flex-col items-center">
+                <div class="bg-blue-100 rounded-full p-3 flex items-center justify-center mb-4">
+                    <svg class="w-8 h-8 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                </div>
+                <h3 class="text-lg font-semibold text-gray-800 mb-2">Notification</h3>
+                <p id="alertMessage" class="text-sm text-gray-600 text-center mb-4"></p>
+                <button id="closeModal" class="px-4 py-2 bg-blue-600 text-white font-semibold rounded-full shadow-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-colors">OK</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main Container -->
+    <div class="w-full max-w-4xl p-8 bg-white rounded-3xl shadow-2xl space-y-8 md:space-y-12">
+
+        <!-- Header -->
+        <header class="text-center space-y-2">
+            <h1 class="text-3xl md:text-4xl font-extrabold text-gray-800 tracking-tight">Student Wellness Check-in</h1>
+            <p class="text-base md:text-lg text-gray-500 max-w-md mx-auto">Your daily moment of reflection and growth.</p>
+            <div class="flex items-center justify-center space-x-2 text-sm text-gray-500">
+                <span>User ID:</span>
+                <span id="userIdDisplay" class="font-mono text-gray-700 text-xs truncate">Loading...</span>
+                <button onclick="copyUserId()" class="text-blue-500 hover:text-blue-700 transition-colors">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7v4a1 1 0 001 1h4a1 1 0 001-1V7m-5 7h5m-5 7h5m-5-7h5m-2 4h2a1 1 0 001-1v-4a1 1 0 00-1-1h-2a1 1 0 00-1 1v4a1 1 0 001 1zm-4-4h2a1 1 0 001-1v-4a1 1 0 00-1-1h-2a1 1 0 00-1 1v4a1 1 0 001 1z"></path></svg>
+                </button>
+            </div>
+        </header>
+        
+        <!-- Main Content -->
+        <main class="space-y-12">
+            <!-- Daily Check-in Section -->
+            <section class="p-6 bg-gray-50 rounded-2xl shadow-lg border border-gray-200">
+                <h2 class="text-2xl font-bold text-gray-800 mb-6 text-center">How are you feeling today?</h2>
+                <form id="checkinForm" class="space-y-6">
+                    <!-- Mood Selection -->
+                    <div class="flex justify-center space-x-4 md:space-x-8">
+                        <div class="flex flex-col items-center">
+                            <span class="mood-emoji" data-mood="5">😊</span>
+                            <span class="text-xs text-gray-500 mt-1">Excellent</span>
+                        </div>
+                        <div class="flex flex-col items-center">
+                            <span class="mood-emoji" data-mood="3">🙂</span>
+                            <span class="text-xs text-gray-500 mt-1">Good</span>
+                        </div>
+                        <div class="flex flex-col items-center">
+                            <span class="mood-emoji" data-mood="0">😐</span>
+                            <span class="text-xs text-gray-500 mt-1">Neutral</span>
+                        </div>
+                        <div class="flex flex-col items-center">
+                            <span class="mood-emoji" data-mood="-3">😟</span>
+                            <span class="text-xs text-gray-500 mt-1">Bad</span>
+                        </div>
+                        <div class="flex flex-col items-center">
+                            <span class="mood-emoji" data-mood="-5">😭</span>
+                            <span class="text-xs text-gray-500 mt-1">Awful</span>
+                        </div>
+                    </div>
+                    
+                    <!-- Journal Entry -->
+                    <div class="w-full">
+                        <label for="journalEntry" class="block text-sm font-medium text-gray-700 mb-2">Journal your thoughts:</label>
+                        <textarea id="journalEntry" class="text-input w-full min-h-[100px]" placeholder="What's on your mind today?"></textarea>
+                    </div>
+                    
+                    <!-- Submit Button -->
+                    <div class="text-center">
+                        <button type="submit" class="w-full md:w-auto px-6 py-3 bg-blue-600 text-white font-semibold rounded-full shadow-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-colors">
+                            Check In
+                        </button>
+                    </div>
+                </form>
+            </section>
+            
+            <!-- Dashboard Section -->
+            <section class="space-y-8">
+                <h2 class="text-2xl font-bold text-gray-800 text-center">Your Wellness Dashboard</h2>
+                
+                <!-- Recommendations -->
+                <div id="recommendations">
+                    <p class="text-center text-gray-500">Check in daily to see personalized recommendations here!</p>
+                </div>
+
+                <!-- Data Visualization -->
+                <div class="p-6 bg-white rounded-2xl shadow-lg border border-gray-200">
+                    <div class="h-64 md:h-96">
+                        <canvas id="moodChart"></canvas>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+</body>
+</html>
